@@ -7,10 +7,11 @@ import logging
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .errors import ArchiveError
 from .meter import Meter
+from .projection import MAX_FRAME_PAGE, ProjectionStore
 from .store import MAX_PAGE_SIZE, ArchiveStore
 
 LOG = logging.getLogger("subtitle_archive.http")
@@ -21,18 +22,30 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: Tuple[str, int], store: ArchiveStore):
+    def __init__(
+        self,
+        address: Tuple[str, int],
+        store: ArchiveStore,
+        projection: Optional[ProjectionStore] = None,
+    ):
         super().__init__(address, ArchiveHandler)
         self.store = store
+        self.projection = projection or ProjectionStore(
+            store.db_path, meter=store.meter
+        )
 
 
 class ArchiveHandler(BaseHTTPRequestHandler):
-    server_version = "SubtitleArchive/1.0"
+    server_version = "SubtitleArchive/1.1"
     protocol_version = "HTTP/1.1"
 
     @property
     def store(self) -> ArchiveStore:
         return self.server.store  # type: ignore[attr-defined]
+
+    @property
+    def projection(self) -> ProjectionStore:
+        return self.server.projection  # type: ignore[attr-defined]
 
     def log_message(self, fmt: str, *args: Any) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
@@ -98,6 +111,39 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON request body must be an object")
         return data
 
+    def enrich_control_headers(self, parts: list[str], body: Dict[str, Any]) -> None:
+        """Allow control version / request id to travel in headers too."""
+        is_control = (
+            (
+                len(parts) == 4
+                and parts[0] == "sessions"
+                and parts[2] in ("clock", "switch")
+            )
+            or (
+                len(parts) == 3
+                and parts[0] == "sessions"
+                and parts[2] in (
+                    "reservations", "advance", "jump", "schedule", "reserve", "switch"
+                )
+            )
+        )
+        if not is_control:
+            return
+        if not any(
+            body.get(name) is not None
+            for name in ("control_version", "control_revision", "base_control_version", "control_seq")
+        ):
+            header_version = self.headers.get("X-Control-Version")
+            if header_version is not None:
+                body["control_version"] = header_version
+        if not any(
+            body.get(name) is not None
+            for name in ("request_id", "request_no", "request_seq", "request_number")
+        ):
+            header_request = self.headers.get("X-Request-Id")
+            if header_request is not None:
+                body["request_id"] = header_request
+
     @staticmethod
     def query_one(query: Dict[str, list[str]], name: str) -> Optional[str]:
         values = query.get(name)
@@ -135,7 +181,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urlparse(self.path)
-            parts = [part for part in parsed.path.split("/") if part != ""]
+            parts = [unquote(part) for part in parsed.path.split("/") if part != ""]
+            if parts and parts[0] == "projection":
+                # Optional unified prefix, e.g. /projection/sessions/...
+                parts = parts[1:]
             query = parse_qs(parsed.query, keep_blank_values=True)
             self.route_get(parts, query)
         except Exception as exc:  # noqa: BLE001 - convert all API errors
@@ -144,9 +193,12 @@ class ArchiveHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             parsed = urlparse(self.path)
-            parts = [part for part in parsed.path.split("/") if part != ""]
+            parts = [unquote(part) for part in parsed.path.split("/") if part != ""]
+            if parts and parts[0] == "projection":
+                parts = parts[1:]
             query = parse_qs(parsed.query, keep_blank_values=True)
             body = self.read_json_body()
+            self.enrich_control_headers(parts, body)
             self.route_post(parts, query, body)
         except Exception as exc:  # noqa: BLE001 - convert all API errors
             self.send_error_json(exc)
@@ -222,6 +274,85 @@ class ArchiveHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 2 and parts[0] == "corrections":
             self.send_json(200, {"correction": self.store.get_correction(parts[1])})
+            return
+
+        # ------------------------------------------------- projection feature
+        if parts == ["cue-sheets"]:
+            self.send_json(200, {"sheets": self.projection.list_sheets()})
+            return
+
+        if len(parts) == 2 and parts[0] == "cue-sheets":
+            self.send_json(200, {"sheet": self.projection.get_sheet(parts[1])})
+            return
+
+        if parts == ["sessions"]:
+            self.send_json(200, {"sessions": self.projection.list_sessions()})
+            return
+
+        if len(parts) == 2 and parts[0] == "sessions":
+            self.send_json(200, {"session": self.projection.get_session(parts[1])})
+            return
+
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "frames":
+            self.handle_frame_page(parts[1], query, screen_id=None)
+            return
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] == "frames"
+            and parts[3] == "current"
+        ):
+            self.send_json(200, self.projection.current_frame(parts[1]))
+            return
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] == "frames"
+        ):
+            seq = self.parse_int(parts[3], "frame_seq", minimum=1)
+            assert seq is not None
+            self.send_json(
+                200, {"frame": self.projection.get_frame(parts[1], seq)}
+            )
+            return
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] == "confirmations"
+        ):
+            self.send_json(
+                200,
+                {"confirmations": self.projection.list_confirmations(parts[1])},
+            )
+            return
+
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "requests":
+            self.send_json(
+                200, {"requests": self.projection.list_requests(parts[1])}
+            )
+            return
+
+        if (
+            len(parts) == 5
+            and parts[0] == "sessions"
+            and parts[2] in ("screens", "screen")
+            and parts[4] == "current"
+        ):
+            self.send_json(
+                200, self.projection.screen_current(parts[1], parts[3])
+            )
+            return
+
+        if (
+            len(parts) == 5
+            and parts[0] == "sessions"
+            and parts[2] in ("screens", "screen")
+            and parts[4] == "frames"
+        ):
+            self.handle_frame_page(parts[1], query, screen_id=parts[3])
             return
 
         self.send_json(
@@ -317,6 +448,133 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.send_json(
                 200,
                 {"correction": self.store.cancel_correction(parts[3])},
+            )
+            return
+
+        # ------------------------------------------------- projection feature
+        if parts == ["cue-sheets"]:
+            sheet = self.projection.register_sheet(body)
+            self.send_json(HTTPStatus.CREATED, {"sheet": sheet})
+            return
+
+        if len(parts) == 3 and parts[0] == "plays" and parts[2] == "cue-sheets":
+            path_play = parts[1]
+            body_play = body.get("play_id")
+            if body_play is not None and str(body_play) != path_play:
+                raise ValueError("play_id in body does not match the URL play_id")
+            body["play_id"] = path_play
+            sheet = self.projection.register_sheet(body)
+            self.send_json(HTTPStatus.CREATED, {"sheet": sheet})
+            return
+
+        if parts == ["sessions"]:
+            opened = self.projection.open_session(body)
+            status = HTTPStatus.CREATED if opened["created"] else HTTPStatus.OK
+            self.send_json(
+                status,
+                {
+                    "session": opened["session"],
+                    "frame": opened["frame"],
+                    "created": opened["created"],
+                },
+            )
+            return
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] == "clock"
+            and parts[3] in ("advance", "jump")
+        ):
+            payload, replayed = self.projection.apply_control(
+                parts[1], parts[3], body
+            )
+            extra = {"X-Idempotent-Replay": "1"} if replayed else None
+            self.send_json(200, payload, extra_headers=extra)
+            return
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] == "switch"
+            and parts[3] == "reserve"
+        ):
+            payload, replayed = self.projection.apply_control(
+                parts[1], "reserve", body
+            )
+            extra = {"X-Idempotent-Replay": "1"} if replayed else None
+            self.send_json(200, payload, extra_headers=extra)
+            return
+
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "reservations":
+            payload, replayed = self.projection.apply_control(
+                parts[1], "reserve", body
+            )
+            extra = {"X-Idempotent-Replay": "1"} if replayed else None
+            self.send_json(200, payload, extra_headers=extra)
+            return
+
+        # Short-form control aliases: /sessions/{id}/advance|jump|schedule|reserve
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("advance", "jump")
+        ):
+            payload, replayed = self.projection.apply_control(
+                parts[1], parts[2], body
+            )
+            extra = {"X-Idempotent-Replay": "1"} if replayed else None
+            self.send_json(200, payload, extra_headers=extra)
+            return
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("schedule", "reserve", "switch")
+        ):
+            payload, replayed = self.projection.apply_control(
+                parts[1], "reserve", body
+            )
+            extra = {"X-Idempotent-Replay": "1"} if replayed else None
+            self.send_json(200, payload, extra_headers=extra)
+            return
+
+        if (
+            len(parts) == 5
+            and parts[0] == "sessions"
+            and parts[2] == "frames"
+            and parts[4] in ("confirm", "confirmations")
+        ):
+            screen_id = body.get("screen_id") or body.get("screen")
+            result = self.projection.confirm_frame(parts[1], screen_id, parts[3])
+            self.send_json(
+                HTTPStatus.CREATED if result["created"] else HTTPStatus.OK,
+                {"confirmation": result},
+            )
+            return
+
+        if (
+            len(parts) == 5
+            and parts[0] == "sessions"
+            and parts[2] in ("screens", "screen")
+            and parts[4] == "confirmations"
+        ):
+            result = self.projection.confirm_frame(
+                parts[1], parts[3], body.get("frame_seq", body.get("frame"))
+            )
+            self.send_json(
+                HTTPStatus.CREATED if result["created"] else HTTPStatus.OK,
+                {"confirmation": result},
+            )
+            return
+
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "confirmations":
+            screen_id = body.get("screen_id") or body.get("screen")
+            frame_seq = body.get("frame_seq", body.get("frame", body.get("frame_no")))
+            result = self.projection.confirm_frame(parts[1], screen_id, frame_seq)
+            self.send_json(
+                HTTPStatus.CREATED if result["created"] else HTTPStatus.OK,
+                {"confirmation": result},
             )
             return
 
@@ -448,11 +706,53 @@ class ArchiveHandler(BaseHTTPRequestHandler):
         # transport failure; missing versions/lines still produce 404/422.
         self.send_json(200, {"verification": payload})
 
+    # ------------------------------------------------------- projection reads
+
+    def handle_frame_page(
+        self,
+        session_id: str,
+        query: Dict[str, list[str]],
+        screen_id: Optional[str],
+    ) -> None:
+        limit = self.parse_int(
+            self.query_one(query, "limit") or self.query_one(query, "page_size"),
+            "limit",
+            default=50,
+            minimum=1,
+            maximum=MAX_FRAME_PAGE,
+        )
+        assert limit is not None
+        cursor = self.query_one(query, "cursor") or self.query_one(query, "resume")
+        after_frame = self.parse_int(
+            self.query_one(query, "after_frame")
+            or self.query_one(query, "after")
+            or self.query_one(query, "position"),
+            "after_frame",
+            minimum=0,
+        )
+        if screen_id is None:
+            payload = self.projection.list_frames(
+                session_id,
+                cursor=cursor,
+                after_frame=after_frame,
+                limit=limit,
+            )
+        else:
+            payload = self.projection.screen_frames(
+                session_id,
+                screen_id,
+                cursor=cursor,
+                after_frame=after_frame,
+                limit=limit,
+            )
+        self.send_json(200, payload)
+
 
 def build_server(db_path: str, host: str = "127.0.0.1", port: int = 8080,
                 meter: Optional[Meter] = None) -> ArchiveHTTPServer:
     store = ArchiveStore(db_path, meter=meter)
-    return ArchiveHTTPServer((host, port), store)
+    projection = ProjectionStore(db_path, meter=store.meter)
+    return ArchiveHTTPServer((host, port), store, projection=projection)
 
 
 def serve(db_path: str, host: str = "127.0.0.1", port: int = 8080) -> None:

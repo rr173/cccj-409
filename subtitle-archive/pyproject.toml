@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subtitle-archive"
-version = "1.0.0"
-description = "Versioned theater subtitle archive with Unicode search and citation migration"
+version = "1.1.0"
+description = "Versioned theater subtitle archive with Unicode search, citation migration and projection show control"
 requires-python = ">=3.10"
 dependencies = []
 

@@ -2,6 +2,8 @@
 
 一个仅使用 Python 标准库的小型 HTTP 服务，用于保存按行排列的剧场字幕、发布不可变版本、按 Unicode 词检索，并把旧版引文迁移到新版。
 
+在档案能力之上，服务还内置了一套**剧场放映控制（Projection）**子系统：登记一经固定的放映提示单（指定演出、已发布字幕版、屏幕集合与毫秒区间内的连续字幕行），开设放映场次并用请求模拟演出时钟与屏幕；推进/跳转/预约切单会按画面变化时刻生成不可变帧，屏幕可分页补读并按画面编号确认，控台可核对每帧每屏的确认情况。全部状态落在同一个 SQLite 数据库中，服务重启、档案发布新版或断线后，原画面、续读位置与补交确认仍然可用。详见下文「[剧场放映控制 API](#8-剧场放映控制提示单--场次--帧--确认)」。
+
 核心约束已经在实现和验收脚本中覆盖：
 
 - 词是 NFC 规范化后、按 Unicode 字母/数字连续串切分的比较键；比较再做 Unicode case folding。
@@ -21,13 +23,18 @@ src/subtitle_archive/
   tokenize.py          # NFC、casefold、Unicode 字母/数字串切分、行切分
   meter.py             # 独立逻辑记录读写计数
   store.py             # SQLite 记录存储、版本布局、检索、引文迁移、发布事务
-  server.py            # 标准库 ThreadingHTTPServer JSON API
+  projection.py        # 放映提示单、场次时钟、帧生成、幂等控制、屏幕续读与确认
+  server.py            # 标准库 ThreadingHTTPServer JSON API（档案 + 放映）
   cli.py               # serve / import-file
   acceptance_data.py   # 确定性验收数据生成
 scripts/
   generate_acceptance_data.py
   acceptance_check.py  # 端到端验收、百万行性能计数、SIGKILL 恢复
-tests/test_archive.py  # 单元测试
+  projection_check.py  # 放映功能 72 项端到端检查（含重启与并发）
+tests/
+  test_archive.py          # 档案单元测试
+  test_projection.py       # 放映领域/并发/持久化单元测试（30 项）
+  test_projection_http.py   # 放映真实 HTTP 测试（5 项）
 examples/sample_subtitles.txt
 main.py                # 无需安装的启动入口
 run.sh                 # 启动包装脚本
@@ -244,6 +251,252 @@ curl -sS -X POST http://127.0.0.1:8080/admin/metrics/reset
 
 计数包含批量操作中的每条记录和分页结果中的每个索引项；初始导入允许完整扫描，不计入纠正预算。验收脚本在重启后的新服务进程上先 reset，再分别测量稀有词查询和“暂存+发布”纠正。
 
+### 8. 剧场放映控制（提示单 / 场次 / 帧 / 确认）
+
+在档案服务上新增了一套用请求模拟演出时钟与屏幕的放映子系统（纯标准库，状态在同一个 SQLite 库中）。它不连接任何真实设备：控台用 JSON 请求推进/跳转时钟、预约切单；模拟屏幕用 GET 补读帧、用 POST 确认帧。完整可运行的端到端脚本见 `scripts/projection_check.py`（72 项检查，含真实子进程重启与并发），领域与 HTTP 测试见 `tests/test_projection.py`、`tests/test_projection_http.py`。
+
+#### 8.1 概念与不变量
+
+- **提示单（cue sheet）**：一次登记即固定，不可修改、不可删除。它指定 `play_id`（档案中的一场演出）、`version`（一个**已发布**字幕版）和本次使用的屏幕编号集合 `screens`。场次始终钉住提示单及其版本；此后档案发布新版本不会自动切换。
+- **提示（cue）**：每条提示有单内唯一 `cue_id`、所属屏幕 `screen`、半开毫秒区间 `[start_ms, end_ms)`（时间为非负整数，`start < end`）和该版本的一段**连续行** `[start_line, end_line]`（均为版本行号，从 1 开始，不得超过该版行数）。同一屏幕的区间可以首尾相接（`prev.end == next.start`），不得重叠；跨屏幕互不约束。没有任何提示覆盖的时刻，该屏幕画面为空。
+- **场次（session）**：用一张提示单开设，时钟 `clock_ms` 从 `0` 开始，控制版号 `control_version` 初始为 `0`，帧号 `frame_seq` 从 1 开始按演出发生顺序单调递增。场次的屏幕集合固定为开场提示单的集合；预约切换的目标提示单必须属于同一场演出且屏幕集合完全相同。
+- **帧（frame）**：每一帧是**所有屏幕**在该时刻的完整画面（含整屏留空的屏幕）。帧内每条字幕都带 `cue_id`、`sheet_id`、`version`、`line`、`text`（逐字原文，另附 `line_uid`）。帧一旦生成即不可变，画面内容以快照存入数据库。
+- **帧生成时刻**：
+  - 开场生成 1 帧（`reason:"open"`，时刻 0）；
+  - 控台**跳转**任意非负毫秒（可倒退）只生成 1 帧（`reason:"jump"`），并撤销未执行的预约、在当前提示单下重新定位；
+  - 预约的切单在推进跨过切换点 `T` 时生效，生成 1 帧（`reason:"switch"`，时刻 `T`，按新单在 `T` 的状态渲染）；
+  - **推进**只允许向前：它为经过的每个“画面变化时刻”（当前所用提示单全部提示区间端点的并集）各生成 1 帧（`reason:"advance"`）；同一毫秒上多屏的变化合并为同一帧。端点按左闭右开语义属于新状态（例如 `[0,3000)` 与 `[3000,6000)` 在 3000 合并为一帧）。
+  - 一次推进跨过切换点时：**严格早于** `T` 的端点按旧单出帧；`T` 本身的切单帧按新单渲染（新单在 `T` 的端点变化自然并入该帧）；`T` 之后的端点按新单出帧。推进终点若不是变化时刻，则不额外产生帧（当前画面仍是最近一帧）。
+  - 跳转倒退后再次推进会在旧时刻上**追加新帧**：`at_ms` 可以重复，帧号严格递增、顺序即发生顺序。
+- **控台并发协议**：每个控台写操作（advance/jump/reserve）都带本场 `request_id` 与所见 `control_version`（也可用请求头 `X-Request-Id` / `X-Control-Version`）。
+  - 新请求的 `control_version` 必须等于当前值；成功后 `control_version + 1`（预约不产生帧，但同样增号）。过期版本返回 `409 ConflictError`。
+  - 同一 `(session_id, request_id)` 且规范化参数完全相同的重送，返回**首次成功的响应体**（帧号等完全一致），即使控制版号已经变化；响应头带 `X-Idempotent-Replay: 1`。
+  - 同号但参数不同返回 `409`；失败的操作在单个 SQLite 事务内回滚，不留下请求记录、版号增长或半批帧。
+  - 进程内以每存储实例的串行锁 + `BEGIN IMMEDIATE` 事务保证并发结果等价于某个串行提交顺序；跨进程由 SQLite 写锁与 `busy_timeout` 保证。
+- **屏幕读取与确认**：屏幕读取当前帧及不透明续读游标 `resume_cursor`；可用 `cursor` 或 `after_frame=<帧号>` 分页补读之后的每一帧（`limit` 1–200，默认 50）。游标编码所属场次与帧号，异场/伪造/越界位置返回 `422`；迟到读者用 `after_frame=0` 即可从头核对。
+  - 屏幕按本场**帧号** `frame_seq` 确认自己应用过该帧；确认记录主键为 `(session_id, frame_seq, screen_id)`，重送只计一次（返回 `duplicate:true` 与首次确认时间），允许迟到补报。
+  - 确认旧帧不会改变当前画面；跳转后碰巧同一毫秒的另一帧拥有不同帧号，确认不会串计。控台可用矩阵接口查看每帧每屏的确认情况。
+- **持久性**：提示单、场次状态、控制请求审计、全部帧快照与确认都在服务同一个 SQLite 文件中。发布新档案版、切换提示单、客户端断线或服务重启后，原帧仍可读取、游标仍可续读、旧帧仍可补交确认。
+
+所有放映接口也支持统一前缀 `/projection/...`（例如 `/projection/sessions/{id}/frames`）。路径中的屏幕/提示/编号使用与 `play_id` 相同的 ASCII token 规则（字母数字开头，可含 `_ . : -`，长度 ≤64）；JSON 中的整数屏幕号会归一化为字符串（`1` 与 `"1"` 是同一屏幕）。
+
+#### 8.2 登记提示单
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/cue-sheets \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "sheet_id": "main-a",
+    "play_id": "hamlet",
+    "version": 1,
+    "title": "第一幕主提示单",
+    "screens": ["S1", "S2"],
+    "cues": [
+      {"cue_id": "c01", "screen": "S1", "start_ms": 0,    "end_ms": 4000,
+       "start_line": 1, "end_line": 2},
+      {"cue_id": "c02", "screen": "S1", "start_ms": 4000, "end_ms": 9000,
+       "start_line": 3, "end_line": 4},
+      {"cue_id": "c03", "screen": "S2", "start_ms": 1200, "end_ms": 5000,
+       "start_line": 5, "end_line": 5}
+    ]
+  }'
+```
+
+`201` 返回 `{"sheet": {"sheet_id": ..., "play_id": ..., "version": 1,
+"screen_ids": ["S1","S2"], "cues": [...]}}`。也可嵌套到演出路径：`POST
+/plays/hamlet/cue-sheets`（路径中的 play_id 必须与 body 一致）。`sheet_id`
+省略时服务生成 `sheet_...`。常用字段别名：`screen_id/screen_no`、
+`start/begin_ms`、`end/finish_ms`、`line_start/from_line`、
+`line_end/to_line`、`cue_id/id`、`screens/screen_ids/screen_numbers`。
+
+查询：
+
+```bash
+curl -sS http://127.0.0.1:8080/cue-sheets
+curl -sS http://127.0.0.1:8080/cue-sheets/main-a
+```
+
+校验失败：未知演出/版本 `404 NotFoundError`；区间重叠、行号越界、屏幕不在集合内、空屏幕集合、区间长度为 0 等 `422 ValidationError`（消息中给出具体 cue/屏幕/时刻）；重复 `sheet_id` 或单内重复 `cue_id` 为 `409 ConflictError`。
+
+#### 8.3 开设场次
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/sessions \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id": "show-2026-0101", "sheet_id": "main-a"}'
+```
+
+`201` 返回：
+
+```json
+{
+  "created": true,
+  "session": {
+    "session_id": "show-2026-0101",
+    "play_id": "hamlet",
+    "sheet_id": "main-a",
+    "current_sheet_id": "main-a",
+    "screen_ids": ["S1", "S2"],
+    "clock_ms": 0,
+    "control_version": 0,
+    "frame_count": 1,
+    "pending_switch": null
+  },
+  "frame": {
+    "frame_seq": 1,
+    "frame_id": "show-2026-0101:1",
+    "at_ms": 0,
+    "reason": "open",
+    "sheet_id": "main-a",
+    "picture": {
+      "at_ms": 0,
+      "sheet_id": "main-a",
+      "screens": {
+        "S1": {"screen_id": "S1", "active": true, "cue_id": "c01",
+               "sheet_id": "main-a", "version": 1,
+               "interval": {"start_ms": 0, "end_ms": 4000},
+               "lines": [
+                 {"cue_id": "c01", "sheet_id": "main-a", "version": 1,
+                  "line": 1, "text": "第一行 开场", "line_uid": "bimp_...:1"}
+               ]},
+        "S2": {"screen_id": "S2", "active": false, "cue_id": null,
+               "lines": []}
+      }
+    },
+    "confirmations": {"S1": null, "S2": null}
+  }
+}
+```
+
+`session_id` 可省略（生成 `sess_...`）。同一 `session_id` 用同一提示单重复开设返回 `200` 且 `created:false`（仍是开场帧）；用不同提示单则 `409`。
+
+查询场次状态/列表：`GET /sessions/{session_id}`、`GET /sessions`。
+
+#### 8.4 控台操作（推进 / 跳转 / 预约切单）
+
+所有写操作 body 必须含 `request_id` 与 `control_version`。三个端点：
+
+```bash
+# 推进 2500ms（相对增量；不能使时钟倒退）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/clock/advance \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id": "op-0001", "control_version": 0, "delta_ms": 2500}'
+
+# 或绝对推进到某毫秒（to_ms；必须 >= 当前 clock_ms）
+#   {"request_id": "op-0002", "control_version": 1, "to_ms": 9000}
+
+# 跳转到任意非负毫秒（可倒退；撤销未执行预约；恰好产生 1 帧）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/clock/jump \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id": "op-0003", "control_version": 2, "to_ms": 1200}'
+
+# 预约在 T=8000 切换到同场、同屏幕集合的另一张提示单 main-b
+# （T 必须严格晚于当前时钟；后一次预约替换前一次；不产生帧）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/switch/reserve \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id": "op-0004", "control_version": 3,
+       "switch_at_ms": 8000, "sheet_id": "main-b"}'
+# 等价别名路径：POST /sessions/{id}/reservations，
+# 字段别名 at_ms / target_sheet_id
+```
+
+成功响应示例（推进）：
+
+```json
+{
+  "session_id": "show-2026-0101",
+  "request_id": "op-0001",
+  "operation": "advance",
+  "control_version": 1,
+  "clock_ms": 2500,
+  "generated_frames": 1,
+  "frames": [ { "frame_seq": 2, "at_ms": 1200, "reason": "advance", "...": "..." } ],
+  "session": { "control_version": 1, "clock_ms": 2500, "frame_count": 2,
+                "current_sheet_id": "main-a", "pending_switch": null }
+}
+```
+
+跨切换点的一次推进可能在 `frames` 中按时间顺序包含若干 `advance` 帧、一个
+`reason:"switch"` 帧和新单的后续 `advance` 帧；响应里的 `session` 已反映提交后的
+时钟、现用提示单与预约状态。重送同一请求（同 body）得到与首次完全相同的 JSON，
+并带响应头 `X-Idempotent-Replay: 1`。控台可随时审计全部请求：
+`GET /sessions/{id}/requests`（含规范化参数与首次响应）。
+
+#### 8.5 屏幕补读当前画面与历史帧
+
+```bash
+# 屏幕读当前帧 + 续读游标
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/screens/S1/current
+
+# 从开头分页补读每一帧（迟到读者）
+curl -sS 'http://127.0.0.1:8080/sessions/show-2026-0101/frames?after_frame=0&limit=50'
+
+# 用上次响应的 next_cursor 续读
+curl -sS 'http://127.0.0.1:8080/sessions/show-2026-0101/frames?cursor=eyJzIjoic2hvdy0...&limit=50'
+
+# 仅某块屏幕视角的分页（同样返回完整帧，额外回显 screen_id）
+curl -sS 'http://127.0.0.1:8080/sessions/show-2026-0101/screens/S2/frames?limit=20'
+
+# 单帧 / 当前帧
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/frames/3
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/frames/current
+```
+
+分页响应：`{"session_id", "screen_ids", "frames":[...], "returned",
+"after_frame", "has_more", "next_cursor", "next_after_frame"}`。每个帧对象含
+`frame_seq`、`frame_id`、`at_ms`、`reason`、`sheet_id`、`request_id`、
+`created_at`、`picture`（全屏幕完整画面）与 `confirmations`（该帧各屏确认状态）。
+
+#### 8.6 屏幕确认与控台核对
+
+```bash
+# 屏幕 S1 确认已应用第 2 号帧（首次 201；重送 200 且 duplicate:true，只计一次）
+curl -sS -X POST \
+  http://127.0.0.1:8080/sessions/show-2026-0101/screens/S1/confirmations \
+  -H 'Content-Type: application/json' -d '{"frame_seq": 2}'
+
+# 等价写法：
+#   POST /sessions/{id}/confirmations            {"screen_id":"S1","frame_seq":2}
+#   POST /sessions/{id}/frames/2/confirm         {"screen_id":"S1"}
+```
+
+确认响应：
+
+```json
+{"confirmation": {"session_id": "show-2026-0101", "frame_seq": 2,
+                  "screen_id": "S1", "confirmed": true,
+                  "confirmed_at": "2026-12-02T21:00:00.123456+00:00",
+                  "created": true, "duplicate": false}}
+```
+
+控台查看每帧各屏幕确认情况：
+
+```bash
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/confirmations
+```
+
+返回 `{"session_id", "screen_ids",
+"frames":[{"frame_seq","at_ms","reason","sheet_id","confirmations":
+{"S1":{"confirmed":true,"confirmed_at":"..."},"S2":null}}],
+"records":[{"frame_seq","screen_id","created_at"}]}`。确认不存在的帧号/屏幕/场次返回 `404`。
+
+#### 8.7 放映功能的测试与验收
+
+```bash
+# 放映领域 + 真实 HTTP 测试（已包含在 unittest discover 中）
+PYTHONPATH=src python3 -m unittest tests.test_projection tests.test_projection_http -v
+
+# 72 项端到端检查：真实子进程服务、完整演出时间线、8 线程同号并发、
+# 12 线程过期版本竞争、SIGTERM 后同库重启续读与补交确认、发布 v2 不切场
+python3 scripts/projection_check.py --work-dir acceptance-run/projection
+
+# scripts/verify.sh 已把上述投影检查纳入一键验收
+scripts/verify.sh
+```
+
+`projection_check.py` 的报告写入 `<work-dir>/projection-report.json`，服务日志为
+`server-1.log` / `server-2.log`。
+
 ## 生成验收数据
 
 生成 2,000 行快速数据：
@@ -290,6 +543,15 @@ scripts/verify.sh
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+其中 `tests/test_projection.py`（30 项领域/并发/持久化测试）与
+`tests/test_projection_http.py`（5 项真实 HTTP 测试）覆盖放映功能的全部规则。
+
+快速放映端到端检查（真实 HTTP 子进程、72 项断言、含重启与并发）：
+
+```bash
+python3 scripts/projection_check.py --work-dir acceptance-run/projection
 ```
 
 快速端到端（2,000 行，含真实 HTTP 子进程和 SIGKILL 恢复）：
