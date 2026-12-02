@@ -1,0 +1,55 @@
+Work directory: acceptance-run/million-extended
+
+[setup] generating/importing 1000000 lines into acceptance-run/million-extended/archive.db
+  PASS  archive database created
+  PASS  health endpoint
+  PASS  HTTP initial import
+  PASS  NFC/casefold search and one hit per line
+  PASS  Unicode token search
+  PASS  first paginated common-word page
+  PASS  cursor returned for more pages
+  PASS  cursor next page continues at line 51
+  PASS  original rare line is readable
+  PASS  same-version citation verifies
+
+[performance] restarting server with empty process cache
+  PASS  rare word returns one line
+  PASS  rare query returns correct v1 line and verbatim text
+  PASS  rare page reads <= 512 index/metadata records plus returned bodies
+  INFO rare query counts: {'index_reads': 1, 'body_reads': 1, 'metadata_reads': 2, 'reads': 4, 'index_writes': 0, 'body_writes': 0, 'metadata_writes': 0, 'writes': 0, 'total_records': 4}
+  PASS  insertion publishes complete version 2
+  PASS  small correction+publication touches <= 4096 records
+  INFO insertion correction counts: {'index_reads': 0, 'body_reads': 0, 'metadata_reads': 8, 'reads': 8, 'index_writes': 3, 'body_writes': 1, 'metadata_writes': 8, 'writes': 12, 'total_records': 20}
+  PASS  version list contains immutable v1 and new v2
+  PASS  rare word still found in v2
+  PASS  insertion shifts rare hit line number without changing text/identity
+  PASS  old citation maps to shifted same line in v2
+  PASS  caption immediately after insertion shifts by one and remains valid
+  PASS  v2 first page before insertion remains numbered 1..50
+  PASS  common-word page reads shifted million-corpus coordinate correctly
+  PASS  incorrect quote is rejected
+  PASS  stage common-caption delete/reinsert
+  PASS  publish common-caption verbatim reinsertion as v3
+  PASS  common caption deleted and reinserted identically expires v2 citation
+  PASS  original v1 common-caption citation also expires after verbatim reinsert
+  PASS  new v3 search hits verbatim reinserted common caption
+  PASS  common caption identical text has distinct UIDs in v2 and v3
+  PASS  stage inserted-line verbatim replacement
+  PASS  publish inserted-line verbatim reinsertion as v4
+  PASS  delete-and-reinsert inserted line same text invalidates old citation
+  PASS  new v4 search hits reinserted inserted text at same displayed line
+  PASS  old v2 body and original citation remain queryable
+  PASS  inserted line identical text in v2/v4 has distinct stable line UIDs
+  PASS  all four published versions remain available
+  PASS  unrelated preserved citation still maps through v4
+
+[recovery] SIGKILL between correction staging and publication
+  PASS  stage correction before simulated crash
+  PASS  after recovery only complete old version is published
+  PASS  old version paginates normally after recovery
+  PASS  staged correction survives and remains unpublished
+  PASS  staged correction can be published after recovery
+  PASS  recovered publication contains inserted line at position 5
+
+Acceptance checks: 43/43 passed
+ACCEPTANCE OK

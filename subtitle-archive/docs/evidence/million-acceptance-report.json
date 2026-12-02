@@ -1,0 +1,47 @@
+{
+  "line_count": 1000000,
+  "rare_query_counts": {
+    "index_reads": 1,
+    "body_reads": 1,
+    "metadata_reads": 2,
+    "reads": 4,
+    "index_writes": 0,
+    "body_writes": 0,
+    "metadata_writes": 0,
+    "writes": 0,
+    "total_records": 4
+  },
+  "insert_correction_counts": {
+    "index_reads": 0,
+    "body_reads": 0,
+    "metadata_reads": 8,
+    "reads": 8,
+    "index_writes": 3,
+    "body_writes": 1,
+    "metadata_writes": 8,
+    "writes": 12,
+    "total_records": 20
+  },
+  "insert_publication": {
+    "correction_id": "corr_83185720b0534858920e3bee37100eb8",
+    "play_id": "acceptance",
+    "version": 2,
+    "parent_version": 1,
+    "line_count": 1000001,
+    "chunks": 3,
+    "idempotent": false
+  },
+  "final_metrics": {
+    "index_reads": 106,
+    "body_reads": 118,
+    "metadata_reads": 104,
+    "reads": 328,
+    "index_writes": 13,
+    "body_writes": 3,
+    "metadata_writes": 26,
+    "writes": 42,
+    "total_records": 370
+  },
+  "checks_passed": 37,
+  "checks_total": 37
+}

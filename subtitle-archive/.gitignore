@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+acceptance-run/
+acceptance-data/
+*.db
+*.db-wal
+*.db-shm
+/tmp/
