@@ -13,6 +13,7 @@ from .errors import ArchiveError
 from .meter import Meter
 from .projection import MAX_FRAME_PAGE, ProjectionStore
 from .store import MAX_PAGE_SIZE, ArchiveStore
+from .tour import TourStore
 
 LOG = logging.getLogger("subtitle_archive.http")
 MAX_BODY_BYTES = 512 * 1024 * 1024
@@ -27,11 +28,15 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
         address: Tuple[str, int],
         store: ArchiveStore,
         projection: Optional[ProjectionStore] = None,
+        tour: Optional[TourStore] = None,
     ):
         super().__init__(address, ArchiveHandler)
         self.store = store
         self.projection = projection or ProjectionStore(
             store.db_path, meter=store.meter
+        )
+        self.tour = tour or TourStore(
+            store.db_path, projection=self.projection, meter=store.meter
         )
 
 
@@ -46,6 +51,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
     @property
     def projection(self) -> ProjectionStore:
         return self.server.projection  # type: ignore[attr-defined]
+
+    @property
+    def tour(self) -> TourStore:
+        return self.server.tour  # type: ignore[attr-defined]
 
     def log_message(self, fmt: str, *args: Any) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
@@ -276,6 +285,58 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"correction": self.store.get_correction(parts[1])})
             return
 
+        # --------------------------------------------------- tour scheduling
+        if parts == ["tour"]:
+            self.send_json(200, {"tour": self.tour.get_tour()})
+            return
+
+        if parts == ["tour", "registration"]:
+            self.send_json(200, {"tour": self.tour.get_tour()})
+            return
+
+        if parts == ["bookings"] or parts == ["tour", "bookings"]:
+            venue = self.query_one(query, "venue") or self.query_one(
+                query, "venue_id"
+            )
+            status = self.query_one(query, "status") or self.query_one(
+                query, "state"
+            )
+            self.send_json(
+                200,
+                {
+                    "bookings": self.tour.list_bookings(
+                        venue=venue, status=status
+                    )
+                },
+            )
+            return
+
+        if (
+            len(parts) == 2
+            and parts[0] == "bookings"
+        ) or (
+            len(parts) == 3
+            and parts[0] == "tour"
+            and parts[1] == "bookings"
+        ):
+            self.send_json(
+                200, {"booking": self.tour.get_booking(parts[-1])}
+            )
+            return
+
+        if (
+            len(parts) == 3
+            and parts[0] == "bookings"
+            and parts[2] in (
+                "status", "pickup", "handoff", "manifest", "cancel",
+                "assignment",
+            )
+        ):
+            self.send_json(
+                200, {"booking": self.tour.get_booking(parts[1])}
+            )
+            return
+
         # ------------------------------------------------- projection feature
         if parts == ["cue-sheets"]:
             self.send_json(200, {"sheets": self.projection.list_sheets()})
@@ -449,6 +510,70 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 200,
                 {"correction": self.store.cancel_correction(parts[3])},
             )
+            return
+
+        # --------------------------------------------------- tour scheduling
+        if parts in (
+            ["tour"], ["tour", "registration"], ["tour", "register"],
+            ["tour", "setup"], ["tours"],
+        ):
+            registered = self.tour.register_tour(body)
+            status = (
+                HTTPStatus.CREATED if registered["created"] else HTTPStatus.OK
+            )
+            self.send_json(
+                status,
+                {
+                    "tour": registered["tour"],
+                    "created": registered["created"],
+                },
+            )
+            return
+
+        if parts == ["bookings"] or parts == ["tour", "bookings"]:
+            booked = self.tour.book(body)
+            status = (
+                HTTPStatus.CREATED if booked["created"] else HTTPStatus.OK
+            )
+            self.send_json(
+                status,
+                {"booking": booked["booking"], "created": booked["created"]},
+            )
+            return
+
+        if (
+            len(parts) == 3
+            and parts[0] == "bookings"
+            and parts[2] in ("cancel", "cancellation")
+        ) or (
+            len(parts) == 4
+            and parts[0] == "tour"
+            and parts[1] == "bookings"
+            and parts[3] in ("cancel", "cancellation")
+        ):
+            booking_id = parts[1] if len(parts) == 3 else parts[2]
+            cancelled = self.tour.cancel_booking(booking_id)
+            self.send_json(200, cancelled)
+            return
+
+        if (
+            len(parts) == 3
+            and parts[0] == "bookings"
+            and parts[2] in ("pickup", "handoff", "open", "open-session",
+                             "issue", "dispatch", "accept", "deploy")
+        ) or (
+            len(parts) == 4
+            and parts[0] == "tour"
+            and parts[1] == "bookings"
+            and parts[3] in ("pickup", "handoff", "open", "open-session",
+                             "issue", "dispatch", "accept", "deploy")
+        ):
+            booking_id = parts[1] if len(parts) == 3 else parts[2]
+            picked = self.tour.pickup_booking(booking_id, body)
+            status = (
+                HTTPStatus.CREATED if picked["created"] else HTTPStatus.OK
+            )
+            self.send_json(status, picked)
             return
 
         # ------------------------------------------------- projection feature
@@ -752,7 +877,10 @@ def build_server(db_path: str, host: str = "127.0.0.1", port: int = 8080,
                 meter: Optional[Meter] = None) -> ArchiveHTTPServer:
     store = ArchiveStore(db_path, meter=meter)
     projection = ProjectionStore(db_path, meter=store.meter)
-    return ArchiveHTTPServer((host, port), store, projection=projection)
+    tour = TourStore(db_path, projection=projection, meter=store.meter)
+    return ArchiveHTTPServer(
+        (host, port), store, projection=projection, tour=tour
+    )
 
 
 def serve(db_path: str, host: str = "127.0.0.1", port: int = 8080) -> None:

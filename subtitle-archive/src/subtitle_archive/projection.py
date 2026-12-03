@@ -590,15 +590,21 @@ class ProjectionStore:
             conn.close()
 
     def open_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Open (or idempotently re-open) a projection session for a sheet.
+
+        The whole check/create is one immediate transaction.  The helper
+        :meth:`open_session_in_transaction` is shared with the tour scheduler so
+        that a pickup can create its projection session, opening frame and
+        device handoff in the *same* SQLite transaction.
+        """
         if not isinstance(payload, dict):
             raise ValidationError("JSON request body must be an object")
         sheet_id = pick(payload, "sheet_id", "cue_sheet_id", "sheet")
         if not sheet_id:
             raise ValidationError("sheet_id is required")
         sheet_id = coerce_id(sheet_id, "sheet_id", ID_RE)
-        sheet = self.get_sheet(sheet_id)
 
-        session_id = pick(payload, "session_id", "id")
+        session_id = pick(payload, "session_id", "session_id_raw", "id")
         if session_id is None or session_id == "":
             session_id = new_session_id()
         else:
@@ -614,78 +620,100 @@ class ProjectionStore:
             conn = self.connect()
             try:
                 with self.transaction(conn, immediate=True):
-                    existing = self._get_session_row(conn, session_id)
-                    if existing is not None:
-                        if existing["sheet_id"] != sheet_id:
-                            raise ConflictError(
-                                f"session {session_id!r} already uses sheet "
-                                f"{existing['sheet_id']!r}; cannot reopen with "
-                                f"{sheet_id!r}"
-                            )
-                        frame_row = self._one(
-                            conn,
-                            "SELECT * FROM frames WHERE session_id=? AND frame_seq=1",
-                            (session_id,),
-                        )
-                        assert frame_row is not None  # invariant: open frame exists
-                        frame = self._frame_dict(conn, frame_row, [])
-                        return {
-                            "session": self.session_dict(existing),
-                            "frame": frame,
-                            "created": False,
-                        }
-
-                    now = utc_now()
-                    picture = self._render_picture(
-                        conn, sheet, sheet["screen_ids"], 0
-                    )
-                    conn.execute(
-                        "INSERT INTO show_sessions(session_id,play_id,sheet_id,"
-                        "current_sheet_id,screen_ids_json,clock_ms,"
-                        "control_version,frame_count,pending_sheet_id,"
-                        "pending_at_ms,pending_request_id,title,created_at,"
-                        "updated_at) VALUES (?,?,?,?,?,0,0,1,NULL,NULL,NULL,?,?,?)",
-                        (
-                            session_id,
-                            sheet["play_id"],
-                            sheet_id,
-                            sheet_id,
-                            json.dumps(sheet["screen_ids"], ensure_ascii=False),
-                            title,
-                            now,
-                            now,
-                        ),
-                    )
-                    self.meter.write("metadata", 1)
-                    conn.execute(
-                        "INSERT INTO frames(session_id,frame_seq,at_ms,reason,"
-                        "sheet_id,request_id,picture_json,created_at) "
-                        "VALUES (?,1,0,'open',?,?,?,?)",
-                        (
-                            session_id,
-                            sheet_id,
-                            open_request_id,
-                            json.dumps(picture, ensure_ascii=False),
-                            now,
-                        ),
-                    )
-                    self.meter.write("metadata", 1)
-
-                    sess_row = self._get_session_row(conn, session_id)
-                    frame_row = self._one(
+                    sheet = self._load_sheet(conn, sheet_id)
+                    return self.open_session_in_transaction(
                         conn,
-                        "SELECT * FROM frames WHERE session_id=? AND frame_seq=1",
-                        (session_id,),
+                        sheet,
+                        session_id=session_id,
+                        title=title,
+                        open_request_id=open_request_id,
                     )
-                    assert sess_row is not None and frame_row is not None
-                    frame = self._frame_dict(conn, frame_row, [])
-                    return {
-                        "session": self.session_dict(sess_row),
-                        "frame": frame,
-                        "created": True,
-                    }
             finally:
                 conn.close()
+
+    def open_session_in_transaction(
+        self,
+        conn: sqlite3.Connection,
+        sheet: Dict[str, Any],
+        *,
+        session_id: str,
+        title: str = "",
+        open_request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create/reuse a session inside an already-open transaction.
+
+        The caller owns the transaction (and the process-wide control lock).
+        Re-opening an existing session with the same sheet is idempotent and
+        returns its opening frame; a different sheet is a conflict.
+        """
+        existing = self._get_session_row(conn, session_id)
+        if existing is not None:
+            if existing["sheet_id"] != sheet["sheet_id"]:
+                raise ConflictError(
+                    f"session {session_id!r} already uses sheet "
+                    f"{existing['sheet_id']!r}; cannot reopen with "
+                    f"{sheet['sheet_id']!r}"
+                )
+            frame_row = self._one(
+                conn,
+                "SELECT * FROM frames WHERE session_id=? AND frame_seq=1",
+                (session_id,),
+            )
+            assert frame_row is not None  # invariant: opening frame exists
+            frame = self._frame_dict(conn, frame_row, [])
+            return {
+                "session": self.session_dict(existing),
+                "frame": frame,
+                "created": False,
+            }
+
+        now = utc_now()
+        picture = self._render_picture(conn, sheet, sheet["screen_ids"], 0)
+        conn.execute(
+            "INSERT INTO show_sessions(session_id,play_id,sheet_id,"
+            "current_sheet_id,screen_ids_json,clock_ms,"
+            "control_version,frame_count,pending_sheet_id,"
+            "pending_at_ms,pending_request_id,title,created_at,"
+            "updated_at) VALUES (?,?,?,?,?,0,0,1,NULL,NULL,NULL,?,?,?)",
+            (
+                session_id,
+                sheet["play_id"],
+                sheet["sheet_id"],
+                sheet["sheet_id"],
+                json.dumps(sheet["screen_ids"], ensure_ascii=False),
+                title,
+                now,
+                now,
+            ),
+        )
+        self.meter.write("metadata", 1)
+        conn.execute(
+            "INSERT INTO frames(session_id,frame_seq,at_ms,reason,"
+            "sheet_id,request_id,picture_json,created_at) "
+            "VALUES (?,1,0,'open',?,?,?,?)",
+            (
+                session_id,
+                sheet["sheet_id"],
+                open_request_id,
+                json.dumps(picture, ensure_ascii=False),
+                now,
+            ),
+        )
+        self.meter.write("metadata", 1)
+
+        sess_row = self._get_session_row(conn, session_id)
+        frame_row = self._one(
+            conn,
+            "SELECT * FROM frames WHERE session_id=? AND frame_seq=1",
+            (session_id,),
+        )
+        assert sess_row is not None and frame_row is not None
+        frame = self._frame_dict(conn, frame_row, [])
+        return {
+            "session": self.session_dict(sess_row),
+            "frame": frame,
+            "created": True,
+        }
 
     # ------------------------------------------------------------- rendering
 

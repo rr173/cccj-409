@@ -12,6 +12,9 @@ python3 -m unittest discover -s "$ROOT_DIR/tests" -v
 python3 "$ROOT_DIR/scripts/projection_check.py" \
   --work-dir "$ROOT_DIR/acceptance-run/projection"
 
+python3 "$ROOT_DIR/scripts/tour_check.py" \
+  --work-dir "$ROOT_DIR/acceptance-run/tour"
+
 if [[ "${1:-}" == "--million" ]]; then
   python3 "$ROOT_DIR/scripts/acceptance_check.py" \
     --million \

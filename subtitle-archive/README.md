@@ -24,6 +24,7 @@ src/subtitle_archive/
   meter.py             # 独立逻辑记录读写计数
   store.py             # SQLite 记录存储、版本布局、检索、引文迁移、发布事务
   projection.py        # 放映提示单、场次时钟、帧生成、幂等控制、屏幕续读与确认
+  tour.py              # 巡演登记、设备接单/取消、领用交接清单与开场事务求解
   server.py            # 标准库 ThreadingHTTPServer JSON API（档案 + 放映）
   cli.py               # serve / import-file
   acceptance_data.py   # 确定性验收数据生成
@@ -31,10 +32,13 @@ scripts/
   generate_acceptance_data.py
   acceptance_check.py  # 端到端验收、百万行性能计数、SIGKILL 恢复
   projection_check.py  # 放映功能 72 项端到端检查（含重启与并发）
+  tour_check.py        # 巡演调度 56 项端到端检查（含重启与并发）
 tests/
   test_archive.py          # 档案单元测试
   test_projection.py       # 放映领域/并发/持久化单元测试（30 项）
   test_projection_http.py   # 放映真实 HTTP 测试（5 项）
+  test_tour.py             # 巡演领域测试（24 项）
+  test_tour_http.py        # 巡演真实 HTTP 测试（15 项，含重启与并发）
 examples/sample_subtitles.txt
 main.py                # 无需安装的启动入口
 run.sh                 # 启动包装脚本
@@ -490,12 +494,215 @@ PYTHONPATH=src python3 -m unittest tests.test_projection tests.test_projection_h
 # 12 线程过期版本竞争、SIGTERM 后同库重启续读与补交确认、发布 v2 不切场
 python3 scripts/projection_check.py --work-dir acceptance-run/projection
 
-# scripts/verify.sh 已把上述投影检查纳入一键验收
+# scripts/verify.sh 已把上述投影检查与巡演检查纳入一键验收
 scripts/verify.sh
 ```
 
 `projection_check.py` 的报告写入 `<work-dir>/projection-report.json`，服务日志为
 `server-1.log` / `server-2.log`。
+
+## 9. 巡演调度（登记 / 接单 / 取消 / 领用）
+
+巡演会在几个场馆之间共用一批字幕屏。放映子系统负责「怎么演」，本节新增
+的巡演调度负责「这场能不能接、开场该交接哪几台实物」。两者共用同一 SQLite
+数据库，接单绑定现有提示单，领用则直接生成现有放映场次和开场画面。
+
+### 9.1 概念
+
+- **巡演登记（tour registration）**：一次登记整段巡演的场馆集合、场馆间
+  **单向**线路与其**正整数**运输分钟数、以及每台设备的编号和第 0 分钟所在
+  场馆。登记在巡演期间固定：同一内容重送返回 `created:false`，任何改动返回
+  `409 ConflictError`。
+- **接单（booking）**：一条接单有唯一 `booking_id`、一张**已登记**的提示单、
+  一个场馆，和一个半开区间 `[start, end)`。所有时间都是同一巡演的非负整数
+  分钟，`start < end`，与放映时钟完全无关。开场所用提示单由接单确定。
+- **承诺**：接单成功即承诺所有**未取消**演出（新旧一起）都能按约使用设备。
+  同一场演出的每块逻辑屏幕使用不同设备；一台设备在整个占用区间内留在该场馆；
+  从第 0 分钟所在场馆到首次使用、以及同一设备的两次使用之间，都要留足沿
+  单向线路的运输时间。线路可以经其他场馆中转，取最短路径；**恰好到达也算
+  可用**；同馆交接无需运输时间。**尚未领用**的演出可以被重新分配设备以腾出
+  空间；已经领用的演出设备固定。若不存在完整可行的安排，接单返回
+  `409 ConflictError`，且不写入任何记录。
+- **每屏可用设备**：接单响应的 `screens` 对每块逻辑屏幕给出 `devices` /
+  `device_ids` / `available` 列表。列出的设备都满足「把该屏钉在这台设备上后，
+  全部未取消演出仍存在可行安排」。列表是逐屏的：跨屏组合由完整求解器保证。
+  接单还会给出一个当前可行的 `assignment` 见证。
+- **取消（cancel）**：只有**未领用**的接单可以取消，取消会释放其设备承诺；
+  重复取消幂等。已领用的接单不能取消（`409`）。
+- **领用（pickup / 交接）**：为已接单且未取消的演出确定每块屏幕的实物设备，
+  返回交接清单（`manifest` / `devices`）和对应放映场次（`session_id`），并在
+  **同一个 SQLite 事务**中生成现有放映场次与开场帧。领用选择的设备必须仍让
+  其余所有未取消接单保持可安排。每场演出只有一次领用开场；重送返回首次的
+  交接清单与场次（`200`）。交接清单一经发出便固定，后续接单、领用、控台
+  跳转 / 切提示单都不会更改它。
+- **直接开场**：原来的 `POST /sessions` 继续可用，直接开设的放映场次不占用
+  任何巡演设备。
+- **并发与持久性**：接单、取消、领用都在进程内串行锁 + `BEGIN IMMEDIATE`
+  事务中完成，结果等价于某个串行顺序；失败的操作整体回滚，不会留下独立于
+  领用结果的半成品场次或首帧。登记、接单状态、交接清单和放映场次都写入同一
+  个 SQLite 文件，服务重启后设备承诺与领用结果仍然有效。
+
+所有时间与设备编号都是普通字符串/整数 token；场馆、设备、接单编号沿用与
+`play_id` 相同的 ASCII token 规则（字母数字开头，可含 `_ . : -`，长度 ≤64）。
+场馆可以写成字符串，也可写 `{"venue_id": "..."}`；设备可写
+`{"device_id": "...", "venue_id": "..."}`、`["D1", "V1"]` 或 `"D1@V1"`；
+线路可写 `{"from": "V1", "to": "V2", "minutes": 4}`、`["V1", "V2", 4]`，
+也可用嵌套映射 `{"V1": {"V2": 4}}`。
+
+### 9.2 登记巡演（每段巡演一次，固定）
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/tour \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tour_id": "east-road",
+    "venues": ["V1", "V2", "V3"],
+    "routes": [
+      {"from": "V1", "to": "V2", "minutes": 4},
+      {"from": "V2", "to": "V1", "minutes": 4},
+      {"from": "V2", "to": "V3", "minutes": 2},
+      {"from": "V3", "to": "V2", "minutes": 2}
+    ],
+    "devices": [
+      {"device_id": "dev-01", "venue_id": "V1"},
+      {"device_id": "dev-02", "venue_id": "V1"},
+      {"device_id": "dev-03", "venue_id": "V2"},
+      {"device_id": "dev-04", "venue_id": "V3"}
+    ]
+  }'
+```
+
+`201` 返回 `{"tour": {...}, "created": true}`；`tour` 含 `venues`、`routes`、
+`devices`、`device_ids`，以及由线路计算出的全对最短运输时间 `distance`
+（不可达为 `null`，同馆为 `0`）。同一内容重送返回 `200` 且 `created:false`，
+内容有任何变化返回 `409`。查询：`GET /tour`（别名 `/tour/registration`）。
+校验失败（零/负分钟、未知场馆、重复设备号、非正区间等）返回 `422`。
+
+### 9.3 接单
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/bookings \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "booking_id": "show-main",
+    "sheet_id": "main-a",
+    "venue_id": "V2",
+    "interval": [40, 50]
+  }'
+```
+
+`interval` 也可写 `{"start": 40, "end": 50}`，或直接给 `start` / `end`
+（也接受 `start_min` / `end_min` 等别名）。`201` 返回：
+
+```json
+{
+  "booking": {
+    "booking_id": "show-main",
+    "sheet_id": "main-a",
+    "play_id": "hamlet",
+    "venue_id": "V2",
+    "interval": {"start": 40, "end": 50},
+    "status": "booked",
+    "screen_ids": ["S1", "S2"],
+    "screens": [
+      {"screen_id": "S1", "devices": ["dev-01", "dev-02"],
+       "device_ids": ["dev-01", "dev-02"], "assigned_device": "dev-01"},
+      {"screen_id": "S2", "devices": ["dev-03", "dev-04"],
+       "device_ids": ["dev-03", "dev-04"], "assigned_device": "dev-03"}
+    ],
+    "assignment": {"S1": "dev-01", "S2": "dev-03"},
+    "manifest": null,
+    "session_id": null,
+    "status": "booked"
+  },
+  "created": true
+}
+```
+
+- 同一 `booking_id` + 完全相同参数重送返回 `200` 且 `created:false`；同号不同
+  参数返回 `409`。
+- 无可行设备安排返回 `409 ConflictError`（消息以 `booking rejected:` 开头），
+  不写记录、不影响既有接单。
+- 提示单未知 `404`，场馆未知 / 区间非法 `422`，未登记巡演时接单 `409`。
+
+查询与列表：
+
+```bash
+curl -sS http://127.0.0.1:8080/bookings/show-main          # 含状态、清单、场次
+curl -sS http://127.0.0.1:8080/bookings?venue=V2&status=booked
+```
+
+`GET /bookings/{id}`（别名 `/tour/bookings/{id}`、`.../status`、`.../manifest`）返回
+`{"booking": {...}}`，其 `status` 为 `booked` / `picked_up` / `cancelled`，
+`manifest` 在领用后为 `{"S1": "dev-01", ...}`。
+
+### 9.4 取消
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/bookings/show-old/cancel
+```
+
+`200` 返回 `{"booking": {...}, "cancelled": true}`。只能取消未领用的接单；
+已领用返回 `409`。取消释放设备承诺，之后的接单可以重新使用这些设备。
+
+### 9.5 领用并开场
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/bookings/show-main/pickup \
+  -H 'Content-Type: application/json' -d '{"session_id": "show-main"}'
+```
+
+`session_id` 可省略（生成 `sess_...`）；若显式给出且该放映场次已存在则 `409`。
+嵌套路径 `/tour/bookings/{id}/pickup` 与 `/bookings/{id}/pickup` 等价。
+首次领用返回 `201`：
+
+```json
+{
+  "booking": {"booking_id": "show-main", "status": "picked_up", "...": "..."},
+  "pickup": {
+    "booking_id": "show-main",
+    "session_id": "show-main",
+    "venue_id": "V2",
+    "start": 40, "end": 50,
+    "screens": [
+      {"screen_id": "S1", "device_id": "dev-01", "session_id": "show-main"},
+      {"screen_id": "S2", "device_id": "dev-03", "session_id": "show-main"}
+    ],
+    "devices": {"S1": "dev-01", "S2": "dev-03"},
+    "manifest": {"S1": "dev-01", "S2": "dev-03"}
+  },
+  "session_id": "show-main",
+  "session": {"session_id": "show-main", "sheet_id": "main-a",
+              "frame_count": 1, "clock_ms": 0, "...": "..."},
+  "frame": {"frame_seq": 1, "reason": "open", "picture": {"...": "..."}},
+  "screens": [...],
+  "devices": {"S1": "dev-01", "S2": "dev-03"},
+  "manifest": {"S1": "dev-01", "S2": "dev-03"},
+  "created": true
+}
+```
+
+顶层 `session_id` / `session` / `frame` / `manifest` 与 `pickup` 内字段等价，
+方便直接取用。生成的场次就是普通放映场次，可继续用第 8 节的
+`/sessions/{id}/clock/advance|jump`、`/sessions/{id}/switch/reserve`、
+`/sessions/{id}/frames` 和确认接口；控台跳转或切提示单不会改变交接清单。
+再次领用同一接单返回 `200`、`created:false`，交接清单、场次与开场帧与首次
+完全一致。领用会重新求解全部未取消接单，选择的设备必须保持其余演出可安排；
+无可行安排时 `409`，且不创建场次或首帧（与放映场次的创建在同一事务中）。
+
+### 9.6 巡演调度的测试与验收
+
+```bash
+# 巡演领域与 HTTP 测试（real ThreadingHTTPServer、重启、并发）
+PYTHONPATH=src python3 -m unittest tests.test_tour tests.test_tour_http -v
+
+# 56 项端到端检查：真实服务子进程、登记固定、运输/同馆规则、换设备、
+# 取消释放、领用开场与清单固定、直接开场不占设备、并发接单、重启保留
+python3 scripts/tour_check.py --work-dir acceptance-run/tour
+```
+
+报告写入 `<work-dir>/tour-report.json`，日志为 `server-1.log` /
+`server-2.log`。`scripts/verify.sh` 已纳入该检查。
 
 ## 生成验收数据
 
