@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .errors import ArchiveError
+from .finance import FinanceStore
 from .meter import Meter
 from .projection import MAX_FRAME_PAGE, ProjectionStore
 from .store import MAX_PAGE_SIZE, ArchiveStore
@@ -29,6 +30,7 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
         store: ArchiveStore,
         projection: Optional[ProjectionStore] = None,
         tour: Optional[TourStore] = None,
+        finance: Optional[FinanceStore] = None,
     ):
         super().__init__(address, ArchiveHandler)
         self.store = store
@@ -38,6 +40,7 @@ class ArchiveHTTPServer(ThreadingHTTPServer):
         self.tour = tour or TourStore(
             store.db_path, projection=self.projection, meter=store.meter
         )
+        self.finance = finance or FinanceStore(store.db_path, meter=store.meter)
 
 
 class ArchiveHandler(BaseHTTPRequestHandler):
@@ -55,6 +58,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
     @property
     def tour(self) -> TourStore:
         return self.server.tour  # type: ignore[attr-defined]
+
+    @property
+    def finance(self) -> FinanceStore:
+        return self.server.finance  # type: ignore[attr-defined]
 
     def log_message(self, fmt: str, *args: Any) -> None:
         LOG.info("%s - %s", self.address_string(), fmt % args)
@@ -416,10 +423,109 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             self.handle_frame_page(parts[1], query, screen_id=parts[3])
             return
 
+        if self._route_finance_get(parts):
+            return
+
         self.send_json(
             HTTPStatus.NOT_FOUND,
             {"error": {"code": "NotFound", "message": f"unknown path: /{'/'.join(parts)}"}},
         )
+
+    def _route_finance_get(self, parts: list[str]) -> bool:
+        # ------------------------------------------------------ finance reads
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("royalty-contract", "finance-contract", "contract")
+        ):
+            self.send_json(200, self.finance.get_contract(parts[1]))
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("royalty-bills", "bills")
+        ):
+            self.send_json(200, self.finance.list_bills(parts[1]))
+            return True
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] in ("royalty-bills", "bills")
+        ):
+            self.send_json(
+                200, self.finance.get_bill(parts[1], parts[3])
+            )
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("payments", "payment-instructions")
+        ):
+            self.send_json(200, self.finance.list_payments(parts[1]))
+            return True
+
+        if (
+            len(parts) == 4
+            and parts[0] == "sessions"
+            and parts[2] in ("payments", "payment-instructions")
+        ):
+            self.send_json(
+                200, self.finance.get_payment(parts[1], parts[3])
+            )
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("refunds", "refund-vouchers")
+        ):
+            self.send_json(200, self.finance.list_refunds(parts[1]))
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in (
+                "reconciliation", "finance", "royalty", "royalty-summary",
+                "payment-reconciliation",
+            )
+        ):
+            self.send_json(200, self.finance.reconciliation(parts[1]))
+            return True
+
+        # Top-level finance aliases: /finance/sessions/{id}/...
+        if len(parts) >= 3 and parts[0] == "finance" and parts[1] == "sessions":
+            sub = parts[2:]
+            if len(sub) == 2 and sub[1] in (
+                "royalty-contract", "finance-contract", "contract",
+            ):
+                self.send_json(200, self.finance.get_contract(sub[0]))
+                return True
+            if len(sub) == 2 and sub[1] in ("royalty-bills", "bills"):
+                self.send_json(200, self.finance.list_bills(sub[0]))
+                return True
+            if len(sub) == 3 and sub[1] in ("royalty-bills", "bills"):
+                self.send_json(200, self.finance.get_bill(sub[0], sub[2]))
+                return True
+            if len(sub) == 2 and sub[1] in ("payments", "payment-instructions"):
+                self.send_json(200, self.finance.list_payments(sub[0]))
+                return True
+            if len(sub) == 3 and sub[1] in ("payments", "payment-instructions"):
+                self.send_json(200, self.finance.get_payment(sub[0], sub[2]))
+                return True
+            if len(sub) == 2 and sub[1] in ("refunds", "refund-vouchers"):
+                self.send_json(200, self.finance.list_refunds(sub[0]))
+                return True
+            if len(sub) == 2 and sub[1] in (
+                "reconciliation", "finance", "royalty", "royalty-summary",
+                "payment-reconciliation",
+            ):
+                self.send_json(200, self.finance.reconciliation(sub[0]))
+                return True
+        return False
 
     def route_post(
         self,
@@ -703,10 +809,135 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if self._route_finance_post(parts, body):
+            return
+
         self.send_json(
             HTTPStatus.NOT_FOUND,
             {"error": {"code": "NotFound", "message": f"unknown path: /{'/'.join(parts)}"}},
         )
+
+    def _finance_response(
+        self,
+        payload: Dict[str, Any],
+        replayed: bool,
+        *,
+        created_flag: Optional[str] = None,
+    ) -> None:
+        created = True
+        if created_flag is not None:
+            created = bool(payload.get(created_flag, False))
+        status = HTTPStatus.OK if (replayed or not created) else HTTPStatus.CREATED
+        extra = {"X-Idempotent-Replay": "1"} if replayed else None
+        self.send_json(status, payload, extra_headers=extra)
+
+    def _route_finance_post(self, parts: list[str], body: Dict[str, Any]) -> bool:
+        # ----------------------------------------------------- finance writes
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("royalty-contract", "finance-contract", "contract")
+        ):
+            payload, replayed = self.finance.register_contract(parts[1], body)
+            self._finance_response(payload, replayed, created_flag="created")
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("royalty-bills", "bills", "bill", "billing",
+                             "royalty-billing")
+        ):
+            payload, replayed = self.finance.issue_bill(parts[1], body)
+            self._finance_response(payload, replayed)
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("payments", "payment-instructions", "payment")
+        ):
+            payload, replayed = self.finance.issue_payment(parts[1], body)
+            self._finance_response(payload, replayed)
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("refunds", "refund-vouchers", "refund")
+        ):
+            payload, replayed = self.finance.record_refund(parts[1], body)
+            self._finance_response(payload, replayed)
+            return True
+
+        if (
+            len(parts) == 5
+            and parts[0] == "sessions"
+            and parts[2] in ("payments", "payment-instructions")
+            and parts[4] in ("bank-result", "bank-results", "result",
+                              "settle", "settlement")
+        ):
+            payload, replayed = self.finance.record_bank_result(
+                parts[1], parts[3], body
+            )
+            self._finance_response(payload, replayed)
+            return True
+
+        if (
+            len(parts) == 3
+            and parts[0] == "sessions"
+            and parts[2] in ("bank-results", "bank-result", "settlements")
+        ):
+            instruction_id = body.get("instruction_id") or body.get("payment_id")
+            if not instruction_id:
+                raise ValueError("instruction_id is required")
+            payload, replayed = self.finance.record_bank_result(
+                parts[1], str(instruction_id), body
+            )
+            self._finance_response(payload, replayed)
+            return True
+
+        # Top-level finance aliases: /finance/sessions/{id}/...
+        if len(parts) >= 3 and parts[0] == "finance" and parts[1] == "sessions":
+            sub = parts[2:]
+            if len(sub) == 2 and sub[1] in (
+                "royalty-contract", "finance-contract", "contract",
+            ):
+                payload, replayed = self.finance.register_contract(sub[0], body)
+                self._finance_response(payload, replayed, created_flag="created")
+                return True
+            if len(sub) == 2 and sub[1] in (
+                "royalty-bills", "bills", "bill", "billing", "royalty-billing",
+            ):
+                payload, replayed = self.finance.issue_bill(sub[0], body)
+                self._finance_response(payload, replayed)
+                return True
+            if len(sub) == 2 and sub[1] in (
+                "payments", "payment-instructions", "payment",
+            ):
+                payload, replayed = self.finance.issue_payment(sub[0], body)
+                self._finance_response(payload, replayed)
+                return True
+            if len(sub) == 2 and sub[1] in (
+                "refunds", "refund-vouchers", "refund",
+            ):
+                payload, replayed = self.finance.record_refund(sub[0], body)
+                self._finance_response(payload, replayed)
+                return True
+            if (
+                len(sub) == 4
+                and sub[1] in ("payments", "payment-instructions")
+                and sub[3] in (
+                    "bank-result", "bank-results", "result", "settle",
+                    "settlement",
+                )
+            ):
+                payload, replayed = self.finance.record_bank_result(
+                    sub[0], sub[2], body
+                )
+                self._finance_response(payload, replayed)
+                return True
+        return False
 
     # ----------------------------------------------------------- endpoints
 
@@ -878,8 +1109,9 @@ def build_server(db_path: str, host: str = "127.0.0.1", port: int = 8080,
     store = ArchiveStore(db_path, meter=meter)
     projection = ProjectionStore(db_path, meter=store.meter)
     tour = TourStore(db_path, projection=projection, meter=store.meter)
+    finance = FinanceStore(db_path, meter=store.meter)
     return ArchiveHTTPServer(
-        (host, port), store, projection=projection, tour=tour
+        (host, port), store, projection=projection, tour=tour, finance=finance
     )
 
 

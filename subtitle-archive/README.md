@@ -25,7 +25,8 @@ src/subtitle_archive/
   store.py             # SQLite 记录存储、版本布局、检索、引文迁移、发布事务
   projection.py        # 放映提示单、场次时钟、帧生成、幂等控制、屏幕续读与确认
   tour.py              # 巡演登记、设备接单/取消、领用交接清单与开场事务求解
-  server.py            # 标准库 ThreadingHTTPServer JSON API（档案 + 放映）
+  finance.py           # 版税固定合同、整场出账/补差、付款指令、银行结果与退款对账
+  server.py            # 标准库 ThreadingHTTPServer JSON API（档案 + 放映 + 财务）
   cli.py               # serve / import-file
   acceptance_data.py   # 确定性验收数据生成
 scripts/
@@ -33,12 +34,15 @@ scripts/
   acceptance_check.py  # 端到端验收、百万行性能计数、SIGKILL 恢复
   projection_check.py  # 放映功能 72 项端到端检查（含重启与并发）
   tour_check.py        # 巡演调度 56 项端到端检查（含重启与并发）
+  finance_check.py     # 版税分账 55 项端到端检查（含重启与并发）
 tests/
   test_archive.py          # 档案单元测试
   test_projection.py       # 放映领域/并发/持久化单元测试（30 项）
   test_projection_http.py   # 放映真实 HTTP 测试（5 项）
   test_tour.py             # 巡演领域测试（24 项）
   test_tour_http.py        # 巡演真实 HTTP 测试（15 项，含重启与并发）
+  test_finance.py          # 版税分账领域/并发/持久化单元测试（17 项）
+  test_finance_http.py     # 版税分账真实 HTTP 测试（5 项，含重启与并发）
 examples/sample_subtitles.txt
 main.py                # 无需安装的启动入口
 run.sh                 # 启动包装脚本
@@ -702,6 +706,151 @@ python3 scripts/tour_check.py --work-dir acceptance-run/tour
 ```
 
 报告写入 `<work-dir>/tour-report.json`，日志为 `server-1.log` /
+`server-2.log`。`scripts/verify.sh` 已纳入该检查。
+
+## 10. 字幕版税分账（固定合同 / 整场出账 / 补差 / 付款对账）
+
+在放映子系统之上新增财务子系统（`src/subtitle_archive/finance.py`，纯标准
+库，状态写入同一个 SQLite 文件）。剧场与字幕版权方按一笔固定版税预算分账：
+财务先为已有放映场次登记固定合同，再按控台实播时长与屏幕确认逐行计权、整场
+出账，并通过模拟银行结果和退款到账凭证完成付款对账。领域规则与 HTTP 测试见
+`tests/test_finance.py`（17 项）、`tests/test_finance_http.py`（5 项），真实
+子进程端到端检查见 `scripts/finance_check.py`（55 项，含重启与并发）。
+
+### 10.1 概念与不变量
+
+- **固定合同**：每个放映场次至多登记一次，给出正整数「分」预算和字幕行到版权方
+  的归属。归属用**已出版版号 + 行号**指定，服务解析为不可变行 UID 并附在档案的
+  行身份上：该行在别的版本移动行号后仍归原版权方；删除后原样插回相同文字会生成
+  新 UID，新行没有归属。同一行不能归给两家；未登记归属的行永远不分账。
+- **实播时长**：只承认控台成功推进（advance）走过的毫秒。一次推进 `a→b` 计入
+  半开区间 `[a,b)`；边界时刻换成新帧，未生成新帧时沿用此前画面。跳转
+  （jump）与预约本身没有时长；跳转后再次推进经过同一位置，在新帧号下另计一次。
+- **首次出账即锁定**：锁定当时已提交的放映进度（时钟、控制版号、帧号）。原放映
+  可以继续操作，但之后走过的时长永远不进入这场账。之后可以重新出账，把锁定范围
+  内**迟到的屏幕确认**计入；锁定范围本身永不改变。
+- **确认与去重**：按场次、帧号和屏幕读取确认，只有已确认的屏幕才提供该帧字幕。
+  同一毫秒内同一行出现在多块已确认屏幕上只记一次；不同的行分别计。版权方权重是
+  其所有归属行被计入毫秒数之和（每行在其出现的每个帧段累计）。
+- **整数分分配**：每次出账都按全部有效权重分**完整**预算：先取各方按比例份额的
+  整数分（向下取整），剩余的分按余数从大到小、同余数按版权方编号字典序逐分补完。
+  全场权重为零时预算暂不分配（账单保留，份额全为 0）。
+- **账单不可变**：每份账单留存当次采用的画面快照、逐屏确认依据、各方权重、应得分
+  和相对上一份账单的带符号差额（首份与零比较）。历史账单不会因补报、切单或档案
+  更新而改变。
+- **付款指令**：金额为正整数分，不得超过「最新应得 − 净实付 − 在途」后的正余额，
+  开出即占用额度。模拟银行对整笔指令确认成功或失败，结果定下来后不能翻转；在途
+  指令始终等待原银行结果，补差降低应得后迟到的成功仍按原金额记账。**净实付 =
+  成功指令金额 − 已到账退款**；净实付超过最新应得时差额显示为应追回额，允许分次
+  录入不超过当前应追回额的实际退款。任何在途款都不算已到账或已退回。可付与应追回
+  最低均为零。
+- **幂等与并发**：每个财务写操作带场次内 `request_id`；重发已成功的编号且业务内容
+  相同则取回第一次的结果（响应头 `X-Idempotent-Replay: 1`），改了操作或参数返回
+  `409`。出账、屏幕确认与资金操作在进程内串行锁 + `BEGIN IMMEDIATE` 事务下等价于
+  某一顺序逐笔办完。所有状态在 SQLite 中，服务重启后接着办账并处理补报。
+
+### 10.2 登记固定合同
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/royalty-contract \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "request_id": "ctr-1",
+    "budget_cents": 1000,
+    "assignments": [
+      {"owner_id": "A", "lines": [
+        {"version": 1, "line": 1}, {"version": 1, "line": 2},
+        {"version": 1, "line": 3}, {"version": 1, "line": 4}]},
+      {"owner_id": "B", "lines": [{"version": 1, "line": 5}]}
+    ]
+  }'
+```
+
+`assignments` 也接受 `{"A": [{"version":1,"line":2}], "B": [...]}` 映射形式；
+`lines` 里可直接给整数行号（默认取当前最新版）或 `{"version","line"}` 对象，也支持
+`start_line/end_line` 连续区间。响应 `201` 返回
+`{"contract": {"session_id","play_id","budget_cents","owner_ids",
+"ownership":[{"owner_id","version","line","line_uid","text"}],"lock":null},
+"created":true}`，其中 `line_uid` 即归属所附着的不可变行身份。同内容重发返回
+`200` 且 `created:false`；改动预算或归属、一行归两家、非正预算分别得到 `409/422`。
+
+### 10.3 整场出账与补差
+
+```bash
+# 首次出账：锁定当前放映进度并按当时已收到的确认分完整预算
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/royalty-bills \
+  -H 'Content-Type: application/json' -d '{"request_id": "bill-1"}'
+
+# 屏幕补交迟到确认后重新出账（同一锁定范围，计入迟到确认）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/royalty-bills \
+  -H 'Content-Type: application/json' -d '{"request_id": "bill-2"}'
+```
+
+账单对象含 `bill_seq`、`budget_cents`、`allocated`、`total_weight`、`lock`
+（锁定的控制版号/时钟/帧号）、按版权方排列的 `owners[].weight/share_cents/delta_cents`
+以及汇总映射 `weights`、`shares_cents`、`deltas_cents`，和 `basis` 依据：
+
+- `basis.segments`：逐帧还原的半开毫秒段 `[{start_ms,end_ms,frame_seq}]`；
+- `basis.frames`：锁定范围内每一帧的 `active_ms`、逐屏 `confirmations`、
+  `confirmed_screens`、完整 `picture` 快照和该帧实际计数的 `counted_line_uids`；
+- `basis.lines`：每条归属行的 `counted_ms` 与所属版权方。
+
+### 10.4 付款指令、模拟银行结果与退款凭证
+
+```bash
+# 开出一笔付款指令（金额不超过当前正余额；可带 instruction_id）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/payments \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"pay-1","owner_id":"A","amount_cents":800,
+       "instruction_id":"pay-1"}'
+
+# 录入模拟银行的整笔结果（succeeded / failed），定案后不可翻转
+curl -sS -X POST \
+  http://127.0.0.1:8080/sessions/show-2026-0101/payments/pay-1/bank-result \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"bk-1","result":"succeeded","bank_reference":"BNK-0001"}'
+
+# 录入退款到账凭证（分次，每次不超过当前应追回额）
+curl -sS -X POST http://127.0.0.1:8080/sessions/show-2026-0101/refunds \
+  -H 'Content-Type: application/json' \
+  -d '{"request_id":"ref-1","owner_id":"A","amount_cents":60,
+       "refund_id":"ref-1","reference":"VOUCHER-1"}'
+```
+
+写响应都附带该版权方的最新 `owner_totals`：`entitlement_cents`（最新应得）、
+`in_flight_cents`（在途）、`succeeded_cents`、`refunded_cents`、`net_paid_cents`
+（净实付）、`payable_cents`（可付，最低 0）、`recoverable_cents`（应追回，最低 0）。
+
+### 10.5 重开账单、查看指令与付款对账
+
+```bash
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/royalty-contract
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/royalty-bills
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/royalty-bills/2
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/payments
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/payments/pay-1
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/refunds
+curl -sS http://127.0.0.1:8080/sessions/show-2026-0101/reconciliation
+```
+
+`reconciliation` 返回预算、锁定信息、账单摘要，以及每家版权方当前的应得、在途、
+成功实付、已退款、净实付、可付、应追回，并列出全部指令与退款凭证。所有财务接口也
+支持统一前缀 `/finance/sessions/{id}/...` 和常用别名（`bills`、`contract`、
+`payment-instructions`、`refund-vouchers` 等）。
+
+### 10.6 财务功能的测试与验收
+
+```bash
+# 财务领域 + 真实 HTTP 测试
+PYTHONPATH=src python3 -m unittest tests.test_finance tests.test_finance_http -v
+
+# 55 项端到端检查：真实服务子进程、合同固定、半开时长与逐屏确认、首次锁定与
+# 迟到补差、整数分分配、在途占用、不可逆银行结果、迟到成功按原额记账、
+# 应追回与分次退款、幂等冲突、同库重启续办
+python3 scripts/finance_check.py --work-dir acceptance-run/finance
+```
+
+报告写入 `<work-dir>/finance-report.json`，日志为 `server-1.log` /
 `server-2.log`。`scripts/verify.sh` 已纳入该检查。
 
 ## 生成验收数据
